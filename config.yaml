@@ -1,0 +1,23 @@
+detector: generic
+
+person_model: yolov8n.pt
+confidence_threshold: 0.5
+iou_threshold: 0.4
+device: mps
+
+input:
+  source: 0
+  width: 1280
+  height: 720
+
+sign_detector:
+  generic:
+    dummy_delay_ms: 0
+  mediapipe:
+    min_hand_detection_confidence: 0.7
+    min_hand_presence_confidence: 0.7
+    min_tracking_confidence: 0.5
+
+benchmark:
+  save_results: true
+  output_path: results/benchmark.json
