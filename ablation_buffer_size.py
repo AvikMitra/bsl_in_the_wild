@@ -180,14 +180,8 @@ def main():
     )
 
     # ── Vocabulary & word embeddings ──────────────────────────────────────────
-    with open(cslr2_cfg["vocab_path"], "rb") as f:
-        raw_vocab = pickle.load(f)
-    if isinstance(raw_vocab, dict):
-        vocab = [None] * len(raw_vocab)
-        for gloss, idx in raw_vocab.items():
-            vocab[idx] = str(gloss).upper()
-    else:
-        vocab = [str(g).upper() for g in raw_vocab]
+    from sign_detector.cslr2_detector import _load_vocab
+    vocab = _load_vocab(cslr2_cfg["vocab_path"])
     gloss_to_idx = {g: i for i, g in enumerate(vocab) if g is not None}
 
     with torch.no_grad():

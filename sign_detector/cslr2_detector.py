@@ -237,6 +237,50 @@ def _build_vit(device):
     return m
 
 
+# ── Vocabulary loading ────────────────────────────────────────────────────────
+
+def _load_vocab(vocab_path):
+    """Load vocabulary from JSON or pickle.
+
+    Supported formats:
+      JSON  {"0": "abandon", "1": "aberdeen", ...}  (idx → gloss, BOBSL default)
+      JSON  {"abandon": 0, "aberdeen": 1, ...}       (gloss → idx)
+      pkl   list of gloss strings
+      pkl   dict gloss → idx  or  idx → gloss
+    Returns a list of gloss strings indexed by integer position.
+    """
+    import json as _json
+    ext = os.path.splitext(vocab_path)[1].lower()
+    if ext == ".json":
+        with open(vocab_path, "r", encoding="utf-8") as f:
+            raw = _json.load(f)
+        vocab = [None] * len(raw)
+        for k, v in raw.items():
+            # {"0": "abandon"} → idx is key, gloss is value
+            if isinstance(v, str):
+                vocab[int(k)] = v.upper()
+            else:
+                # {"abandon": 0} → gloss is key, idx is value
+                vocab[int(v)] = str(k).upper()
+    else:
+        with open(vocab_path, "rb") as f:
+            raw = pickle.load(f)
+        if isinstance(raw, dict):
+            vocab = [None] * len(raw)
+            first_val = next(iter(raw.values()))
+            if isinstance(first_val, int):
+                # {gloss: idx}
+                for gloss, idx in raw.items():
+                    vocab[idx] = str(gloss).upper()
+            else:
+                # {idx: gloss}
+                for idx, gloss in raw.items():
+                    vocab[int(idx)] = str(gloss).upper()
+        else:
+            vocab = [str(g).upper() for g in raw]
+    return vocab
+
+
 # ── Checkpoint loading ────────────────────────────────────────────────────────
 
 def _load_components(checkpoint_path, device):
@@ -354,14 +398,7 @@ class CSLR2Detector(SignDetectorBase):
         )
 
         print("[CSLR2] Loading vocabulary…")
-        with open(cfg["vocab_path"], "rb") as f:
-            raw_vocab = pickle.load(f)
-        if isinstance(raw_vocab, dict):
-            self._vocab = [None] * len(raw_vocab)
-            for gloss, idx in raw_vocab.items():
-                self._vocab[idx] = str(gloss)
-        else:
-            self._vocab = [str(g) for g in raw_vocab]
+        self._vocab = _load_vocab(cfg["vocab_path"])
 
         self._word_embds = _get_word_embeddings(
             self._text_word_ll,
