@@ -1,24 +1,3 @@
-"""CSLR2-based BSL sign detector.
-
-Inference pipeline per frame:
-  1. Preprocess BGR crop → normalised tensor
-  2. Extract 768-dim visual feature with ViT-B/16 (CLS token)
-  3. Append feature to a rolling buffer
-  4. When buffer is full: run CSLR2 transformer → frame-level token embeddings
-  5. Cosine nearest-neighbour match against projected word embeddings → gloss
-  6. Temporal majority vote over the buffer → single label + confidence
-
-Required config keys (under sign_detector.cslr2 in config.yaml):
-  checkpoint       - path to the model_best.pth checkpoint file
-  vocab_path       - path to the vocabulary pickle (dict gloss→idx or list)
-  word_embds_path  - path to pre-computed T5-large word embeddings pickle
-                     (optional; computed and cached on first run if absent)
-
-Optional config keys:
-  buffer_size      - frames to accumulate before running the transformer (default: 32)
-  predict_interval - run transformer every N frames (default: 1)
-"""
-
 import collections
 import copy
 import math
@@ -36,7 +15,6 @@ from torchvision import transforms
 from torchvision.models import ViT_B_16_Weights, vit_b_16
 
 from .base import SignDetectorBase
-
 
 
 def _clones(module, nb_clones):
@@ -90,14 +68,14 @@ class _MultiHeadedAttention(nn.Module):
     def forward(self, query, key, value, mask=None):
         if mask is not None:
             mask = mask.unsqueeze(1)
-        nbatches = query.size(0)
+        b = query.size(0)
         query, key, value = [
-            l(x).view(nbatches, -1, self.h, self.d_k).transpose(1, 2)
+            l(x).view(b, -1, self.h, self.d_k).transpose(1, 2)
             for l, x in zip(self.linears, (query, key, value))
         ]
         x, self.attn = self.attention(query, key, value, mask=mask,
                                       dropout=self.dropout)
-        x = x.transpose(1, 2).contiguous().view(nbatches, -1, self.h * self.d_k)
+        x = x.transpose(1, 2).contiguous().view(b, -1, self.h * self.d_k)
         return self.linears[-1](x)
 
 
@@ -218,8 +196,6 @@ def _make_video_encoder(vocab=8697, N=6, d_model=768, d_ff=2048,
     return model
 
 
-# ── Visual feature extractor ──────────────────────────────────────────────────
-
 _PREPROCESS = transforms.Compose([
     transforms.ToTensor(),
     transforms.Resize((224, 224), antialias=True),
@@ -310,11 +286,8 @@ def _load_components(checkpoint_path, device):
     return video_encoder, video_token_ll, text_word_ll
 
 
-# ── Word embeddings ───────────────────────────────────────────────────────────
-
 def _get_word_embeddings(text_word_ll, vocab, word_embds_path,
                          checkpoint_path, device):
-    """Return projected, L2-normalised word embeddings (vocab_size, 256)."""
     cache = (
         word_embds_path
         if word_embds_path
@@ -345,7 +318,7 @@ def _get_word_embeddings(text_word_ll, vocab, word_embds_path,
                     vocab[i : i + batch],
                     padding=True, truncation=True, return_tensors="pt"
                 ).to(device)
-                out  = t5(**enc).last_hidden_state        # (B, seq, 1024)
+                out  = t5(**enc).last_hidden_state
                 mask = enc["attention_mask"].unsqueeze(-1).float()
                 chunks.append(((out * mask).sum(1) / mask.sum(1)).cpu())
         raw = torch.cat(chunks).to(device)
@@ -355,22 +328,14 @@ def _get_word_embeddings(text_word_ll, vocab, word_embds_path,
             pickle.dump(raw.cpu().numpy(), f)
 
     with torch.no_grad():
-        projected = F.normalize(text_word_ll(raw), dim=-1)  # (vocab, 256)
+        projected = F.normalize(text_word_ll(raw), dim=-1)
     return projected
 
 
-# ── Detector ──────────────────────────────────────────────────────────────────
-
-_BUFFERING = {"label": "buffering…", "confidence": 0.0}
+_WAITING = {"label": "buffering…", "confidence": 0.0}
 
 
 class CSLR2Detector(SignDetectorBase):
-    """BSL sign detector backed by cslr2 pretrained weights.
-
-    Maintains an independent frame buffer and frame counter per tracked person
-    so that multiple people signing simultaneously are handled correctly.
-    Buffers for people who disappear are pruned automatically.
-    """
 
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -382,11 +347,11 @@ class CSLR2Detector(SignDetectorBase):
         self._buffer_size      = cfg.get("buffer_size", 32)
         self._predict_interval = cfg.get("predict_interval", 1)
 
-        # Per-person state — keyed by person_id (falls back to "default")
-        self._buffers  = {}   # person_id -> deque of feature tensors
-        self._counts   = {}   # person_id -> frame counter
-        self._results  = {}   # person_id -> last prediction dict
-        self._last_seen = {}  # person_id -> global frame number
+        # per-person state, keyed by person_id
+        self._buffers   = {}
+        self._counts    = {}
+        self._results   = {}
+        self._last_seen = {}
 
         self._global_frame = 0
 
@@ -408,25 +373,20 @@ class CSLR2Detector(SignDetectorBase):
             self.device,
         )
 
-        # Per-stage wall-clock timings (ms) from the most recent predict() call.
-        # Keys: "vit_ms", "encoder_ms", "nn_lookup_ms"
-        self._last_stage_ms: dict = {}
+        self._timings: dict = {}
 
         print(
             f"[CSLR2] Ready — {len(self._vocab)} glosses, "
             f"buffer {self._buffer_size} frames per person"
         )
 
-    # ── Helpers ───────────────────────────────────────────────────────────────
-
     def _ensure_person(self, pid):
         if pid not in self._buffers:
             self._buffers[pid]  = collections.deque(maxlen=self._buffer_size)
             self._counts[pid]   = 0
-            self._results[pid]  = _BUFFERING
+            self._results[pid]  = _WAITING
 
     def _prune_stale(self):
-        """Remove state for people not seen in the last buffer_size frames."""
         stale = [
             pid for pid, last in self._last_seen.items()
             if self._global_frame - last > self._buffer_size
@@ -443,32 +403,32 @@ class CSLR2Detector(SignDetectorBase):
         rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
         t = _PREPROCESS(rgb).unsqueeze(0).to(self.device)
         t0 = time.perf_counter()
-        feat = self._vit(t).squeeze(0)  # (768,)
+        feat = self._vit(t).squeeze(0)
         if self.device.type == "cuda":
             torch.cuda.synchronize()
-        self._last_stage_ms["vit_ms"] = (time.perf_counter() - t0) * 1000
+        self._timings["vit_ms"] = (time.perf_counter() - t0) * 1000
         return feat
 
     @torch.no_grad()
     def _run_inference(self, pid) -> dict:
         import time
-        feats = torch.stack(list(self._buffers[pid])).unsqueeze(0)  # (1, T, 768)
+        feats = torch.stack(list(self._buffers[pid])).unsqueeze(0)
 
         t0 = time.perf_counter()
-        enc_out = self._video_encoder(feats)
-        if isinstance(enc_out, tuple):
-            enc_out = enc_out[0]          # (1, T+1, 768) — first token is CLS
-        frame_tokens = enc_out[:, 1:, :]  # (1, T, 768) — skip CLS
-        tokens = F.normalize(self._video_token_ll(frame_tokens), dim=-1)  # (1, T, 256)
+        out = self._video_encoder(feats)
+        if isinstance(out, tuple):
+            out = out[0]
+        frame_tokens = out[:, 1:, :]
+        tokens = F.normalize(self._video_token_ll(frame_tokens), dim=-1)
         if self.device.type == "cuda":
             torch.cuda.synchronize()
-        self._last_stage_ms["encoder_ms"] = (time.perf_counter() - t0) * 1000
+        self._timings["encoder_ms"] = (time.perf_counter() - t0) * 1000
 
         t1 = time.perf_counter()
-        logits = tokens @ self._word_embds.T                               # (1, T, vocab)
+        logits = tokens @ self._word_embds.T
         if self.device.type == "cuda":
             torch.cuda.synchronize()
-        self._last_stage_ms["nn_lookup_ms"] = (time.perf_counter() - t1) * 1000
+        self._timings["nn_lookup_ms"] = (time.perf_counter() - t1) * 1000
 
         preds = logits[0].argmax(dim=-1).cpu().tolist()
         confs = logits[0].max(dim=-1).values.cpu().tolist()
@@ -479,10 +439,7 @@ class CSLR2Detector(SignDetectorBase):
         return {"label": label, "confidence": avg_conf}
 
     def get_stage_timings(self) -> dict:
-        """Return a copy of per-stage timings (ms) from the most recent predict() call."""
-        return dict(self._last_stage_ms)
-
-    # ── Public API ────────────────────────────────────────────────────────────
+        return dict(self._timings)
 
     def predict(self, crop: np.ndarray, person_id=None) -> dict:
         pid = person_id if person_id is not None else "default"

@@ -1,27 +1,3 @@
-"""
-eval_baselines.py — Baseline evaluation script for the BSL pipeline.
-
-Runs all baselines and the full contrastive model against annotated test clips
-and reports signing activity detection and gloss retrieval metrics.
-
-Expected annotation CSV format (--annotations):
-    video_path,start_sec,end_sec,gloss,is_signing
-    /data/bobsl/clip01.mp4,0.0,2.4,HELLO,1
-    /data/bobsl/clip02.mp4,0.0,1.8,THANK-YOU,1
-    ...
-
-    - video_path  : path to the video file for this clip
-    - start_sec   : clip start time in seconds
-    - end_sec     : clip end time in seconds
-    - gloss       : ground-truth BSL gloss label (must appear in vocab)
-    - is_signing  : 1 if the person is signing, 0 otherwise
-
-Usage:
-    python eval_baselines.py --config config.yaml --annotations test.csv
-    python eval_baselines.py --config config.yaml --annotations test.csv --skip-activity
-    python eval_baselines.py --config config.yaml --annotations test.csv --skip-retrieval
-"""
-
 import argparse
 import collections
 import csv
@@ -44,7 +20,6 @@ def load_config(config_path):
 
 
 def read_annotations(csv_path):
-    """Return list of dicts with keys: video_path, start_sec, end_sec, gloss, is_signing."""
     rows = []
     with open(csv_path, newline="") as f:
         reader = csv.DictReader(f)
@@ -60,13 +35,12 @@ def read_annotations(csv_path):
 
 
 def extract_frames(video_path, start_sec, end_sec, fps=25):
-    """Return list of BGR frames for the given time range."""
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open video: {video_path}")
-    native_fps = cap.get(cv2.CAP_PROP_FPS) or fps
-    start_frame = int(start_sec * native_fps)
-    end_frame   = int(end_sec   * native_fps)
+    vid_fps = cap.get(cv2.CAP_PROP_FPS) or fps
+    start_frame = int(start_sec * vid_fps)
+    end_frame   = int(end_sec   * vid_fps)
     cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
     frames = []
     for _ in range(end_frame - start_frame):
@@ -79,7 +53,6 @@ def extract_frames(video_path, start_sec, end_sec, fps=25):
 
 
 def compute_activity_metrics(preds, labels):
-    """Accuracy, precision, recall for the signing (1) class."""
     tp = sum(p == 1 and l == 1 for p, l in zip(preds, labels))
     fp = sum(p == 1 and l == 0 for p, l in zip(preds, labels))
     fn = sum(p == 0 and l == 1 for p, l in zip(preds, labels))
@@ -90,11 +63,10 @@ def compute_activity_metrics(preds, labels):
     return {"accuracy": acc, "precision": prec, "recall": rec}
 
 
-def compute_retrieval_metrics(ranked_lists, targets, vocab_size):
-    """Top-1, Top-5, MRR given per-clip ranked gloss index lists and target indices."""
+def compute_retrieval_metrics(rankings, targets, vocab_size):
     top1 = top5 = mrr = 0.0
     n = len(targets)
-    for ranked, tgt in zip(ranked_lists, targets):
+    for ranked, tgt in zip(rankings, targets):
         if tgt in ranked[:1]:
             top1 += 1
         if tgt in ranked[:5]:
@@ -112,7 +84,6 @@ def compute_retrieval_metrics(ranked_lists, targets, vocab_size):
 
 
 def brightness_predict_activity(frames, threshold=100):
-    """Predict signing if mean brightness > threshold."""
     if not frames:
         return 0
     mean_brightness = np.mean([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).mean()
@@ -143,9 +114,8 @@ def build_mediapipe(cfg):
 
 
 def mediapipe_predict_activity(landmarker, frames):
-    """Predict signing if hands are detected in any frame of the clip."""
     import mediapipe as mp
-    for frame in frames[::3]:           # sample every 3rd frame for speed
+    for frame in frames[::3]:  # sample every 3rd frame
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         result = landmarker.detect(mp_image)
@@ -173,7 +143,6 @@ def build_vit(device):
 
 @torch.no_grad()
 def extract_clip_features(vit, preprocess, frames, device):
-    """Return (T, 768) tensor of ViT CLS features for each frame."""
     feats = []
     for frame in frames:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -181,34 +150,33 @@ def extract_clip_features(vit, preprocess, frames, device):
         feats.append(vit(t).squeeze(0))
     if not feats:
         return torch.zeros(0, 768, device=device)
-    return torch.stack(feats)             # (T, 768)
+    return torch.stack(feats)
 
 
 def load_vocab_and_embeddings(cfg, device):
-    cslr2_cfg = cfg["sign_detector"]["cslr2"]
+    cslr2 = cfg["sign_detector"]["cslr2"]
 
     from sign_detector.cslr2_detector import _load_vocab
-    vocab = _load_vocab(cslr2_cfg["vocab_path"])
+    vocab = _load_vocab(cslr2["vocab_path"])
     gloss_to_idx = {g: i for i, g in enumerate(vocab) if g is not None}
 
-    word_embds_path = cslr2_cfg.get("word_embds_path")
-    if word_embds_path and os.path.exists(word_embds_path):
-        with open(word_embds_path, "rb") as f:
+    embds_path = cslr2.get("word_embds_path")
+    if embds_path and os.path.exists(embds_path):
+        with open(embds_path, "rb") as f:
             raw = pickle.load(f)
         raw = torch.as_tensor(np.array(raw), dtype=torch.float32).to(device)
     else:
         raise FileNotFoundError(
-            f"word_embds_path not found: {word_embds_path}. "
+            f"word_embds_path not found: {embds_path}. "
             "Run the main pipeline once so it caches the embeddings."
         )
 
-    return vocab, gloss_to_idx, raw   # raw: (V, 1024) T5 embeddings
+    return vocab, g2i, raw
 
 
 def build_vit_nn_projection(cfg, device):
-    """Load video_token_ll weights from checkpoint to project 768→256."""
-    checkpoint_path = cfg["sign_detector"]["cslr2"]["checkpoint"]
-    ckpt  = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt_path = cfg["sign_detector"]["cslr2"]["checkpoint"]
+    ckpt  = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     state = ckpt.get("model", ckpt)
     if any(k.startswith("module.") for k in state):
         state = {k[len("module."):]: v for k, v in state.items()}
@@ -233,25 +201,17 @@ def build_vit_nn_projection(cfg, device):
 
 
 @torch.no_grad()
-def vit_nn_ranked(feats, video_proj, word_embds_256):
-    """
-    feats           : (T, 768)
-    video_proj      : Linear(768→256)
-    word_embds_256  : (V, 256) L2-normalised
-    Returns ranked list of gloss indices (most similar first), by mean pooling.
-    """
+def vit_nn_ranked(feats, vid_proj, word_embds):
     if feats.shape[0] == 0:
-        return list(range(word_embds_256.shape[0]))
-    tokens = F.normalize(video_proj(feats), dim=-1)   # (T, 256)
-    pooled = tokens.mean(0, keepdim=True)              # (1, 256)
+        return list(range(word_embds.shape[0]))
+    tokens = F.normalize(vid_proj(feats), dim=-1)
+    pooled = tokens.mean(0, keepdim=True)
     pooled = F.normalize(pooled, dim=-1)
-    sims   = (pooled @ word_embds_256.T).squeeze(0)   # (V,)
+    sims   = (pooled @ word_embds.T).squeeze(0)
     return sims.argsort(descending=True).cpu().tolist()
 
 
 def build_full_model(cfg, device):
-    """Load the trained sign encoder (video encoder + projection heads)."""
-    # Import inline to avoid circular deps
     sys.path.insert(0, os.path.dirname(__file__))
     from sign_detector.cslr2_detector import CSLR2Detector
     detector = CSLR2Detector(cfg["sign_detector"]["cslr2"])
@@ -259,54 +219,37 @@ def build_full_model(cfg, device):
 
 
 @torch.no_grad()
-def full_model_ranked(detector, feats, word_embds_256):
-    """
-    feats          : (T, 768) already on device
-    Returns ranked gloss indices via temporal encoder + majority vote similarity.
-    """
+def full_model_ranked(detector, feats, word_embds):
     if feats.shape[0] < detector._buffer_size:
-        # pad by repeating last frame
         pad = detector._buffer_size - feats.shape[0]
         feats = torch.cat([feats, feats[-1:].expand(pad, -1)], dim=0)
 
-    enc_out = detector._video_encoder(feats.unsqueeze(0))
-    if isinstance(enc_out, tuple):
-        enc_out = enc_out[0]
-    frame_tokens = enc_out[:, 1:, :]                               # (1, T, 768)
-    tokens  = F.normalize(detector._video_token_ll(frame_tokens), dim=-1)  # (1, T, 256)
-    pooled  = tokens.mean(1)                                       # (1, 256)
+    out = detector._video_encoder(feats.unsqueeze(0))
+    if isinstance(out, tuple):
+        out = out[0]
+    frame_tokens = out[:, 1:, :]
+    tokens  = F.normalize(detector._video_token_ll(frame_tokens), dim=-1)
+    pooled  = tokens.mean(1)
     pooled  = F.normalize(pooled, dim=-1)
-    sims    = (pooled @ word_embds_256.T).squeeze(0)               # (V,)
+    sims    = (pooled @ word_embds.T).squeeze(0)
     return sims.argsort(descending=True).cpu().tolist()
 
 
 @torch.no_grad()
-def contrastive_predict_activity(feats, detector, word_embds_256,
-                                  threshold=0.3):
-    """Predict signing (1) or not-signing (0) using the contrastive model.
-
-    Per the paper: "a frame is classified as signing whenever the buffer is
-    full and the top-1 cosine similarity exceeds a fixed threshold of 0.3;
-    frames in the buffering phase are classified as not signing."
-
-    feats : (T, 768) — ViT features for the clip; if fewer than buffer_size
-            frames are available the clip is treated as still buffering → 0.
-    """
+def contrastive_predict_activity(feats, detector, word_embds, threshold=0.3):
     T_buf = detector._buffer_size
     if feats.shape[0] < T_buf:
-        return 0   # still buffering
+        return 0  # still buffering
 
-    # Pad to exactly buffer_size by repeating last frame
     if feats.shape[0] > T_buf:
         feats = feats[:T_buf]
 
-    enc_out = detector._video_encoder(feats.unsqueeze(0))
-    if isinstance(enc_out, tuple):
-        enc_out = enc_out[0]
-    frame_tokens = enc_out[:, 1:, :]                                        # (1, T, 768)
-    tokens       = F.normalize(detector._video_token_ll(frame_tokens), dim=-1)  # (1, T, 256)
-    # Top-1 cosine similarity for each frame token, then take the max over frames
-    sims         = (tokens[0] @ word_embds_256.T)                           # (T, V)
+    out = detector._video_encoder(feats.unsqueeze(0))
+    if isinstance(out, tuple):
+        out = out[0]
+    frame_tokens = out[:, 1:, :]
+    tokens       = F.normalize(detector._video_token_ll(frame_tokens), dim=-1)
+    sims         = (tokens[0] @ word_embds.T)
     max_sim      = sims.max().item()
     return int(max_sim > threshold)
 
@@ -317,14 +260,10 @@ def main():
     parser.add_argument("--annotations",     required=True,
                         help="CSV file: video_path,start_sec,end_sec,gloss,is_signing")
     parser.add_argument("--output",          default="eval_results.json")
-    parser.add_argument("--skip-activity",   action="store_true",
-                        help="Skip signing activity detection evaluation")
-    parser.add_argument("--skip-retrieval",  action="store_true",
-                        help="Skip gloss retrieval evaluation")
-    parser.add_argument("--skip-mediapipe",  action="store_true",
-                        help="Skip MediaPipe baseline (requires model file)")
-    parser.add_argument("--device",          default=None,
-                        help="Override device (cuda/cpu)")
+    parser.add_argument("--skip-activity",   action="store_true")
+    parser.add_argument("--skip-retrieval",  action="store_true")
+    parser.add_argument("--skip-mediapipe",  action="store_true")
+    parser.add_argument("--device",          default=None)
     args = parser.parse_args()
 
     cfg    = load_config(args.config)
@@ -338,24 +277,22 @@ def main():
     print("[eval] Building ViT-B/16…")
     vit, preprocess = build_vit(device)
 
-    vocab, gloss_to_idx, raw_word_embds = load_vocab_and_embeddings(cfg, device)
+    vocab, g2i, raw_word_embds = load_vocab_and_embeddings(cfg, device)
     print(f"[eval] Vocabulary: {len(vocab)} glosses")
 
-    retrieval_clips = [a for a in annotations
-                       if a["gloss"] in gloss_to_idx]
-    missing = len(annotations) - len(retrieval_clips)
+    clips = [a for a in annotations if a["gloss"] in g2i]
+    missing = len(annotations) - len(clips)
     if missing:
         print(f"[eval] {missing} clips have glosses not in vocab — excluded from retrieval")
 
     results = {}
 
-    # ── Load contrastive model once (used in both activity and retrieval) ─────
-    video_proj = text_ll = word_embds_256 = detector = None
+    vid_proj = text_ll = word_embds = detector = None
     try:
         print("[eval] Building projection heads from checkpoint…")
-        video_proj, text_ll = build_vit_nn_projection(cfg, device)
+        vid_proj, text_ll = build_vit_nn_projection(cfg, device)
         with torch.no_grad():
-            word_embds_256 = F.normalize(text_ll(raw_word_embds), dim=-1)
+            word_embds = F.normalize(text_ll(raw_word_embds), dim=-1)
         print("[eval] Loading full contrastive model…")
         detector = build_full_model(cfg, device)
     except Exception as e:
@@ -372,12 +309,12 @@ def main():
             except Exception as e:
                 print(f"[eval] MediaPipe unavailable ({e}), skipping")
 
-        brightness_preds, mediapipe_preds, contrastive_preds, gt_activity = [], [], [], []
+        brightness_preds, mediapipe_preds, contrastive_preds, labels = [], [], [], []
 
         for i, ann in enumerate(annotations):
             print(f"\r[eval]   clip {i+1}/{len(annotations)}", end="", flush=True)
             frames = extract_frames(ann["video_path"], ann["start_sec"], ann["end_sec"])
-            gt_activity.append(ann["is_signing"])
+            labels.append(ann["is_signing"])
 
             brightness_preds.append(brightness_predict_activity(frames))
 
@@ -386,73 +323,72 @@ def main():
                     mediapipe_predict_activity(mp_landmarker, frames)
                 )
 
-            if detector is not None and word_embds_256 is not None:
+            if detector is not None and word_embds is not None:
                 feats = extract_clip_features(vit, preprocess, frames, device)
                 contrastive_preds.append(
-                    contrastive_predict_activity(feats, detector, word_embds_256)
+                    contrastive_predict_activity(feats, detector, word_embds)
                 )
 
         print()
         results["activity"] = {
             "brightness_threshold": compute_activity_metrics(
-                brightness_preds, gt_activity),
+                brightness_preds, labels),
         }
         if mediapipe_preds:
             results["activity"]["mediapipe"] = compute_activity_metrics(
-                mediapipe_preds, gt_activity)
+                mediapipe_preds, labels)
         if contrastive_preds:
             results["activity"]["contrastive_model"] = compute_activity_metrics(
-                contrastive_preds, gt_activity)
+                contrastive_preds, labels)
 
         for method, m in results["activity"].items():
             print(f"  {method:30s}  acc={m['accuracy']*100:.1f}%  "
                   f"prec={m['precision']*100:.1f}%  rec={m['recall']*100:.1f}%")
 
-    if not args.skip_retrieval and retrieval_clips:
+    if not args.skip_retrieval and clips:
         print("\n[eval] === Gloss Retrieval ===")
 
-        # Model already loaded above; bail out if unavailable
-        if video_proj is None or detector is None:
+        if vid_proj is None or detector is None:
             print("[eval] Skipping retrieval — contrastive model could not be loaded")
         else:
-            freq_counter    = collections.Counter(a["gloss"] for a in retrieval_clips)
-            most_common_idx = gloss_to_idx[freq_counter.most_common(1)[0][0]]
+            freq_counter = collections.Counter(a["gloss"] for a in clips)
+            top_idx      = g2i[freq_counter.most_common(1)[0][0]]
 
-            targets         = [gloss_to_idx[a["gloss"]] for a in retrieval_clips]
-            random_ranked   = []
-            freq_ranked     = []
-            vit_nn_ranked_l = []
-            full_ranked     = []
+            targets      = [g2i[a["gloss"]] for a in clips]
+            rand_preds   = []
+            freq_preds   = []
+            vit_ranked   = []
+            full_preds   = []
 
             vocab_indices = list(range(len(vocab)))
 
-            for i, ann in enumerate(retrieval_clips):
-                print(f"\r[eval]   clip {i+1}/{len(retrieval_clips)}", end="", flush=True)
+            for i, ann in enumerate(clips):
+                print(f"\r[eval]   clip {i+1}/{len(clips)}", end="", flush=True)
                 frames = extract_frames(ann["video_path"], ann["start_sec"], ann["end_sec"])
                 feats  = extract_clip_features(vit, preprocess, frames, device)
 
                 shuffled = vocab_indices.copy()
                 random.shuffle(shuffled)
-                random_ranked.append(shuffled)
+                rand_preds.append(shuffled)
 
-                rest = [i for i in vocab_indices if i != most_common_idx]
+                rest = [i for i in vocab_indices if i != top_idx]
                 random.shuffle(rest)
-                freq_ranked.append([most_common_idx] + rest)
+                freq_preds.append([top_idx] + rest)
 
-                vit_nn_ranked_l.append(
-                    vit_nn_ranked(feats, video_proj, word_embds_256)
+                vit_ranked.append(
+                    vit_nn_ranked(feats, vid_proj, word_embds)
                 )
 
-                full_ranked.append(
-                    full_model_ranked(detector, feats, word_embds_256)
+                full_preds.append(
+                    full_model_ranked(detector, feats, word_embds)
                 )
 
             print()
             results["retrieval"] = {
-                "random":            compute_retrieval_metrics(random_ranked,   targets, len(vocab)),
-                "frequency_prior":   compute_retrieval_metrics(freq_ranked,     targets, len(vocab)),
-                "vit_nn_no_encoder": compute_retrieval_metrics(vit_nn_ranked_l, targets, len(vocab)),
-                "contrastive_model": compute_retrieval_metrics(full_ranked,     targets, len(vocab)),
+                "random":            compute_retrieval_metrics(rand_preds,  targets, len(vocab)),
+                "frequency_prior":   compute_retrieval_metrics(freq_preds,  targets, len(vocab)),
+                "vit_nn_no_encoder": compute_retrieval_metrics(vit_ranked,  targets, len(vocab)),
+                "contrastive_model": compute_retrieval_metrics(full_preds,  targets, len(vocab)),
             }
 
             print(f"  {'Method':30s}  Top-1    Top-5    MRR")

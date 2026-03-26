@@ -24,14 +24,6 @@ def build_pipeline(cfg_path="config.yaml"):
     prev_ids = {}
 
     def process(frame):
-        """Run the full pipeline on one frame.
-
-        Returns:
-            people   : list of per-person dicts (bbox, id, prediction)
-            timings  : dict of per-stage wall-clock times in ms
-                       Keys: detect_ms, track_ms, crop_ms,
-                             vit_ms, encoder_ms, nn_lookup_ms
-        """
         nonlocal prev_ids
         timings = {}
 
