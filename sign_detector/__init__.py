@@ -1,10 +1,12 @@
 import yaml
 from .generic import GenericDetector
 from .mediapipe_detector import MediapipeDetector
+from .cslr2_detector import CSLR2Detector
 
 _registry = {
     "generic": GenericDetector,
     "mediapipe": MediapipeDetector,
+    "cslr2": CSLR2Detector,
 }
 
 

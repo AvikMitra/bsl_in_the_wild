@@ -1,9 +1,9 @@
-detector: generic
+detector: cslr2
 
 person_model: yolov8n.pt
 confidence_threshold: 0.5
 iou_threshold: 0.4
-device: mps
+device: cuda
 
 input:
   source: 0
@@ -17,6 +17,19 @@ sign_detector:
     min_hand_detection_confidence: 0.7
     min_hand_presence_confidence: 0.7
     min_tracking_confidence: 0.5
+  cslr2:
+    # Path to the model checkpoint (.pth)
+    checkpoint: "C:/path/to/model_best.pth"
+    # Path to the vocabulary pickle file
+    vocab_path: "C:/path/to/vocab.pkl"
+    # Path to pre-computed T5-large word embeddings (optional).
+    # If absent, they are computed automatically on first run (~30 s) and
+    # cached alongside the checkpoint as word_embds_t5large.pkl.
+    word_embds_path: "C:/path/to/word_embds.pkl"
+    # Number of frames to accumulate before running the transformer
+    buffer_size: 32
+    # Run the transformer every N frames (1 = every frame; raise for lower GPU load)
+    predict_interval: 1
 
 benchmark:
   save_results: true

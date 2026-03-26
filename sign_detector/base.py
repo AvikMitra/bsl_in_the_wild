@@ -7,7 +7,7 @@ class SignDetectorBase(ABC):
         self.cfg = cfg
 
     @abstractmethod
-    def predict(self, crop: np.ndarray) -> dict:
+    def predict(self, crop: np.ndarray, person_id=None) -> dict:
         pass
 
     def warmup(self):

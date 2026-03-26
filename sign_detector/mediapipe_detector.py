@@ -27,7 +27,7 @@ class MediapipeDetector(SignDetectorBase):
             )
         return p
 
-    def predict(self, crop: np.ndarray) -> dict:
+    def predict(self, crop: np.ndarray, person_id=None) -> dict:
         rgb = crop[:, :, ::-1]
         mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         result = self.landmarker.detect(mp_img)

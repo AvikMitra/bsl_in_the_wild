@@ -32,7 +32,7 @@ def build_pipeline(cfg_path="config.yaml"):
             if crop.size == 0:
                 p["prediction"] = {"label": "?", "confidence": 0.0}
                 continue
-            p["prediction"] = sign_model.predict(crop)
+            p["prediction"] = sign_model.predict(crop, person_id=p["id"])
         return people
 
     return process, cfg
