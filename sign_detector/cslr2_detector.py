@@ -1,8 +1,5 @@
 """CSLR2-based BSL sign detector.
 
-The cslr2 transformer encoder is embedded here verbatim from
-github.com/gulvarol/cslr2 so no separate clone of that repo is needed.
-
 Inference pipeline per frame:
   1. Preprocess BGR crop → normalised tensor
   2. Extract 768-dim visual feature with ViT-B/16 (CLS token)
@@ -41,7 +38,6 @@ from torchvision.models import ViT_B_16_Weights, vit_b_16
 from .base import SignDetectorBase
 
 
-# ── cslr2 transformer encoder (verbatim from gulvarol/cslr2) ─────────────────
 
 def _clones(module, nb_clones):
     return nn.ModuleList([copy.deepcopy(module) for _ in range(nb_clones)])
@@ -171,7 +167,6 @@ class _Generator(nn.Module):
 
 
 class _EncoderWithLinear(nn.Module):
-    """Matches gulvarol/cslr2 EncoderWithLinear exactly."""
 
     def __init__(self, encoder, generator, src_embed, d_model=768,
                  contrastive=False):
@@ -376,6 +371,10 @@ class CSLR2Detector(SignDetectorBase):
             self.device,
         )
 
+        # Per-stage wall-clock timings (ms) from the most recent predict() call.
+        # Keys: "vit_ms", "encoder_ms", "nn_lookup_ms"
+        self._last_stage_ms: dict = {}
+
         print(
             f"[CSLR2] Ready — {len(self._vocab)} glosses, "
             f"buffer {self._buffer_size} frames per person"
@@ -403,22 +402,36 @@ class CSLR2Detector(SignDetectorBase):
 
     @torch.no_grad()
     def _extract_feature(self, crop_bgr: np.ndarray) -> torch.Tensor:
+        import time
         rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
         t = _PREPROCESS(rgb).unsqueeze(0).to(self.device)
-        return self._vit(t).squeeze(0)  # (768,)
+        t0 = time.perf_counter()
+        feat = self._vit(t).squeeze(0)  # (768,)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        self._last_stage_ms["vit_ms"] = (time.perf_counter() - t0) * 1000
+        return feat
 
     @torch.no_grad()
     def _run_inference(self, pid) -> dict:
+        import time
         feats = torch.stack(list(self._buffers[pid])).unsqueeze(0)  # (1, T, 768)
 
+        t0 = time.perf_counter()
         enc_out = self._video_encoder(feats)
         if isinstance(enc_out, tuple):
             enc_out = enc_out[0]          # (1, T+1, 768) — first token is CLS
-
         frame_tokens = enc_out[:, 1:, :]  # (1, T, 768) — skip CLS
-
         tokens = F.normalize(self._video_token_ll(frame_tokens), dim=-1)  # (1, T, 256)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        self._last_stage_ms["encoder_ms"] = (time.perf_counter() - t0) * 1000
+
+        t1 = time.perf_counter()
         logits = tokens @ self._word_embds.T                               # (1, T, vocab)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        self._last_stage_ms["nn_lookup_ms"] = (time.perf_counter() - t1) * 1000
 
         preds = logits[0].argmax(dim=-1).cpu().tolist()
         confs = logits[0].max(dim=-1).values.cpu().tolist()
@@ -427,6 +440,10 @@ class CSLR2Detector(SignDetectorBase):
         avg_conf = float(np.mean([c for p, c in zip(preds, confs) if p == best]))
         label    = self._vocab[best] or f"gloss_{best}"
         return {"label": label, "confidence": avg_conf}
+
+    def get_stage_timings(self) -> dict:
+        """Return a copy of per-stage timings (ms) from the most recent predict() call."""
+        return dict(self._last_stage_ms)
 
     # ── Public API ────────────────────────────────────────────────────────────
 

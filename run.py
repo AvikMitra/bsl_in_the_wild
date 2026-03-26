@@ -6,6 +6,7 @@ from person_detector import PersonDetector
 from crop_tracker import crop_person, assign_ids
 from renderer import draw_results
 from sign_detector import load_detector
+from sign_detector.cslr2_detector import CSLR2Detector
 from benchmark_runner import run_benchmark
 
 
@@ -23,17 +24,48 @@ def build_pipeline(cfg_path="config.yaml"):
     prev_ids = {}
 
     def process(frame):
+        """Run the full pipeline on one frame.
+
+        Returns:
+            people   : list of per-person dicts (bbox, id, prediction)
+            timings  : dict of per-stage wall-clock times in ms
+                       Keys: detect_ms, track_ms, crop_ms,
+                             vit_ms, encoder_ms, nn_lookup_ms
+        """
         nonlocal prev_ids
+        timings = {}
+
+        t0 = time.perf_counter()
         people = detector.detect(frame)
+        timings["detect_ms"] = (time.perf_counter() - t0) * 1000
+
+        t0 = time.perf_counter()
         people = assign_ids(prev_ids, people)
         prev_ids = {p["id"]: p["bbox"] for p in people}
+        timings["track_ms"] = (time.perf_counter() - t0) * 1000
+
+        vit_ms = encoder_ms = nn_ms = 0.0
         for p in people:
+            t0 = time.perf_counter()
             crop = crop_person(frame, p["bbox"])
+            timings.setdefault("crop_ms", 0.0)
+            timings["crop_ms"] += (time.perf_counter() - t0) * 1000
+
             if crop.size == 0:
                 p["prediction"] = {"label": "?", "confidence": 0.0}
                 continue
             p["prediction"] = sign_model.predict(crop, person_id=p["id"])
-        return people
+
+            if isinstance(sign_model, CSLR2Detector):
+                inner = sign_model.get_stage_timings()
+                vit_ms     += inner.get("vit_ms", 0.0)
+                encoder_ms += inner.get("encoder_ms", 0.0)
+                nn_ms      += inner.get("nn_lookup_ms", 0.0)
+
+        timings["vit_ms"]       = vit_ms
+        timings["encoder_ms"]   = encoder_ms
+        timings["nn_lookup_ms"] = nn_ms
+        return people, timings
 
     return process, cfg
 
@@ -65,7 +97,7 @@ def main():
         ok, frame = cap.read()
         if not ok:
             break
-        people = process(frame)
+        people, _ = process(frame)
         now = time.time()
         fps = 1.0 / max(now - prev_time, 1e-6)
         prev_time = now
