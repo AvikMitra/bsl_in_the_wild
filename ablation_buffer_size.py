@@ -143,7 +143,7 @@ def main():
     )
 
     # ── Vocabulary & word embeddings ──────────────────────────────────────────
-    with open(cslr2_cfg["vocab_path"], "rb") as f:
+    with open(cslr2["vocab_path"], "rb") as f:
         raw_vocab = pickle.load(f)
     if isinstance(raw_vocab, dict):
         vocab = [None] * len(raw_vocab)
@@ -151,7 +151,7 @@ def main():
             vocab[idx] = str(gloss).upper()
     else:
         vocab = [str(g).upper() for g in raw_vocab]
-    gloss_to_idx = {g: i for i, g in enumerate(vocab) if g is not None}
+    g2i = {g: i for i, g in enumerate(vocab) if g is not None}
 
     with torch.no_grad():
         raw_embds = pickle.load(open(cslr2["word_embds_path"], "rb"))
