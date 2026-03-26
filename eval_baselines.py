@@ -158,7 +158,7 @@ def load_vocab_and_embeddings(cfg, device):
 
     from sign_detector.cslr2_detector import _load_vocab
     vocab = _load_vocab(cslr2["vocab_path"])
-    gloss_to_idx = {g: i for i, g in enumerate(vocab) if g is not None}
+    g2i = {g: i for i, g in enumerate(vocab) if g is not None}
 
     embds_path = cslr2.get("word_embds_path")
     if embds_path and os.path.exists(embds_path):
