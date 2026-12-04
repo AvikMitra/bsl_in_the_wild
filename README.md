@@ -288,3 +288,7 @@ sign_detector/
 
 ---
 
+
+## Contributors
+
+Jeffrin and Avik Mitra.
